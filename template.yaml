@@ -85,13 +85,20 @@ Resources:
               Action: ssm:PutParameter
               Resource:
                 - !Sub arn:aws:ssm:us-west-2:*:parameter/bot-agent/${Stage}/cotizacion_counter
+                - !Sub arn:aws:ssm:us-west-2:*:parameter/bot-agent/${Stage}/guia_counter
+                - !Sub arn:aws:ssm:us-west-2:*:parameter/bot-agent/${Stage}/oc_counter
                 - !Sub arn:aws:ssm:us-west-2:*:parameter/bot-agent/${Stage}/graph/refresh_token
             - Effect: Allow
               Action: lambda:InvokeFunction
               Resource:
                 - !Sub arn:aws:lambda:us-west-2:*:function:fourdist-${Stage}-*
+            # Guides are kept with the invoices, in the bucket of the Fordist stack
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub arn:aws:s3:::distribution-${Stage}-sunat-documents/*/09/*
       Environment:
         Variables:
+          DOCUMENTS_BUCKET: !Sub distribution-${Stage}-sunat-documents
           SSM_PREFIX: !Sub /bot-agent/${Stage}
 
 Outputs:

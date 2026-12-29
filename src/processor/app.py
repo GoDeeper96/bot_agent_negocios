@@ -21,7 +21,9 @@ from auth import get_token
 from claude_client import GeminiClient
 from pos_api import PosApiClient, PosApiError
 from session import Session, SessionManager
-from sunat_client import SunatClient, _ubigeo
+from sunat_client import (
+    GUIA_OWN_RECEIVER_REASONS, GUIA_REASONS, GUIA_SUPPLIER_REASONS, SunatClient, _PERU_TZ, _ubigeo,
+)
 from whatsapp import WhatsAppClient
 
 logger = logging.getLogger()
@@ -184,13 +186,14 @@ _EXAMPLE_COTIZACION = (
 _EXAMPLE_GUIA = (
     "*📋 Ejemplo de Guía de Remisión:*\n\n"
     "```\n"
-    "Guía de remisión para TRANSPORTES EL RAPIDO S.A.C.\n"
-    "RUC 20512345678\n\n"
+    "Guía de remisión por venta para TRANSPORTES EL RAPIDO S.A.C.\n"
+    "RUC 20512345678\n"
+    "Factura: E001-474\n\n"
     "Bienes:\n"
     "- 50 bolsas arroz 50kg c/u\n"
     "- 20 cajas aceite vegetal\n"
     "Peso total: 2500 KG\n\n"
-    "Partida: Cal. Los Eucaliptos Mza A Lote 5, Villa El Salvador, Lima\n"
+    "Partida: Cal. Los Eucaliptos Mz A Lote 5, Villa El Salvador, Lima\n"
     "Llegada: Av. Industrial 450, Ate, Lima\n"
     "Fecha traslado: 2026-04-28\n\n"
     "Conductor: Juan Perez Quispe\n"
@@ -690,6 +693,8 @@ def _handle_collecting(phone, text, session, sessions, wa, config):
     # Guia fields are only required when the document is actually a guia
     if doc_now != 'guia':
         missing = [f for f in missing if not f.startswith('guia_')]
+    else:
+        missing = _guia_missing(extracted)
 
     if missing:
         preview = _format_partial_preview(extracted)
@@ -879,17 +884,65 @@ def _next_guia_number(ssm_prefix: str) -> str:
     return str(next_val).zfill(8)
 
 
+def _guia_reason(guia: dict) -> str:
+    return guia.get('reason') or '01'
+
+
+def _guia_ubigeos(guia: dict) -> tuple:
+    """The district written in the address wins over the code the model read."""
+    return (
+        _ubigeo(guia.get('departure_address')) or guia.get('departure_ubigeo'),
+        _ubigeo(guia.get('arrival_address')) or guia.get('arrival_ubigeo'),
+    )
+
+
+def _guia_missing(extracted: dict) -> list:
+    """What SUNAT asks for depends on the reason, so it is checked here and not by the model."""
+    guia = extracted.get('guia') or {}
+    items = extracted.get('items') or []
+    reason = _guia_reason(guia)
+    has = lambda *fields: all(guia.get(f) for f in fields)
+    dep_ubigeo, arr_ubigeo = _guia_ubigeos(guia)
+    checks = {
+        'items':              bool(items),
+        'quantity':           all(i.get('quantity') for i in items),
+        'guia_reason':        reason in GUIA_REASONS,
+        'guia_receiver':      reason in GUIA_OWN_RECEIVER_REASONS or has('receiver_ruc', 'receiver_name'),
+        'guia_supplier':      reason not in GUIA_SUPPLIER_REASONS or has('supplier_ruc', 'supplier_name'),
+        'guia_establishment': reason != '04' or has('departure_establishment', 'arrival_establishment'),
+        'guia_addresses':     has('departure_address', 'arrival_address'),
+        'guia_district':      not has('departure_address', 'arrival_address') or bool(dep_ubigeo and arr_ubigeo),
+        'guia_driver':        has('driver_firstname', 'driver_lastname', 'driver_dni', 'driver_license'),
+        'guia_vehicle':       has('vehicle_plate'),
+        'guia_weight':        has('total_weight_kg'),
+        'guia_date':          has('transport_date'),
+    }
+    return [field for field, ok in checks.items() if not ok]
+
+
 def _format_guia_preview(extracted: dict) -> str:
     guia = extracted.get('guia') or {}
+    reason = _guia_reason(guia)
     items = extracted.get('items', [])
     sep = "─────────────────────"
     lines = [
         "*🚚 GUÍA DE REMISIÓN*",
         sep,
-        f"👤 *{(guia.get('receiver_name') or '-').upper()}*",
+        f"📋 Motivo: *{GUIA_REASONS.get(reason, reason)}*",
     ]
-    if guia.get('receiver_ruc'):
-        lines.append(f"   RUC: {guia['receiver_ruc']}")
+    if reason in GUIA_OWN_RECEIVER_REASONS:
+        lines.append("👤 Destinatario: *NEGOCIOS MULTIPLES LICHAN S.A.C.*")
+    else:
+        lines.append(f"👤 *{(guia.get('receiver_name') or '-').upper()}*")
+        if guia.get('receiver_ruc'):
+            lines.append(f"   RUC: {guia['receiver_ruc']}")
+    if reason in GUIA_SUPPLIER_REASONS:
+        lines.append(f"🏢 Proveedor: {(guia.get('supplier_name') or '-').upper()}")
+        lines.append(f"   RUC: {guia.get('supplier_ruc') or '-'}")
+    if guia.get('invoice_number'):
+        lines.append(f"🧾 Factura: {guia['invoice_number'].upper()}")
+    elif reason == '01':
+        lines.append("🧾 _Sin factura relacionada_")
     lines.append(sep)
     lines.append("📦 *BIENES*")
     for item in items:
@@ -910,7 +963,7 @@ def _format_guia_preview(extracted: dict) -> str:
     if driver_name:
         lines.append(f"🚗 Conductor: {driver_name}")
     if guia.get('driver_dni'):
-        lines.append(f"   DNI: {guia['driver_dni']}")
+        lines.append(f"   {'CE' if len(guia['driver_dni']) == 9 else 'DNI'}: {guia['driver_dni']}")
     if guia.get('driver_license'):
         lines.append(f"   Licencia: {guia['driver_license']}")
     if guia.get('vehicle_plate'):
@@ -924,49 +977,58 @@ def _handle_guia_submit(phone, session, sessions, wa, config):
     guia = extracted.get('guia') or {}
 
     try:
-        ssm_prefix = os.environ['SSM_PREFIX']
-        number = _next_guia_number(ssm_prefix)
+        reason = _guia_reason(guia)
+        dep_ubigeo, arr_ubigeo = _guia_ubigeos(guia)
+        related_docs = []
+        if guia.get('invoice_number'):
+            # In a purchase or a pick-up the invoice is the supplier's
+            issuer = guia.get('supplier_ruc') if reason in GUIA_SUPPLIER_REASONS else _COMPANY_RUC
+            related_docs.append({'type': '01', 'number': guia['invoice_number'], 'issuer_ruc': issuer})
 
         sunat = SunatClient(
             persona_id=config['sunat_persona_id'],
             persona_token=config['sunat_persona_token'],
         )
-
-        # Departure ubigeo: use extracted or default Lima Cercado
-        dep_ubigeo = guia.get('departure_ubigeo') or _ubigeo(guia.get('departure_address', ''))
-        arr_ubigeo = guia.get('arrival_ubigeo') or _ubigeo(guia.get('arrival_address', ''))
-
+        number = _next_guia_number(os.environ['SSM_PREFIX'])
         result = sunat.send_guia(
             serie=_GUIA_SERIE,
             number=number,
-            receiver_ruc=guia.get('receiver_ruc', ''),
-            receiver_name=guia.get('receiver_name', ''),
+            reason=reason,
+            receiver_ruc=guia.get('receiver_ruc') or '',
+            receiver_name=guia.get('receiver_name') or '',
+            supplier_ruc=guia.get('supplier_ruc'),
+            supplier_name=guia.get('supplier_name'),
+            related_docs=related_docs,
             items=extracted.get('items', []),
-            total_weight_kg=float(guia.get('total_weight_kg') or 1),
-            departure_address=guia.get('departure_address', _COMPANY_ADDR),
+            total_weight_kg=float(guia['total_weight_kg']),
+            departure_address=guia['departure_address'],
             departure_ubigeo=dep_ubigeo,
-            arrival_address=guia.get('arrival_address', ''),
+            departure_establishment=guia.get('departure_establishment'),
+            arrival_address=guia['arrival_address'],
             arrival_ubigeo=arr_ubigeo,
-            transport_date=guia.get('transport_date') or datetime.now().strftime('%Y-%m-%d'),
+            arrival_establishment=guia.get('arrival_establishment'),
+            transport_date=guia.get('transport_date') or datetime.now(_PERU_TZ).strftime('%Y-%m-%d'),
             driver_firstname=guia.get('driver_firstname', ''),
             driver_lastname=guia.get('driver_lastname', ''),
             driver_dni=guia.get('driver_dni', ''),
             driver_license=guia.get('driver_license', ''),
             vehicle_plate=guia.get('vehicle_plate', ''),
-            transport_mode=guia.get('transport_mode', '02'),
+            transport_mode=guia.get('transport_mode') or '02',
         )
 
         full_number = f"{_GUIA_SERIE}-{number}"
-        faults = result.get('faults', [])
-        if faults:
-            fault_msg = '; '.join(str(f) for f in faults)
-            wa.send_text(phone, f"⚠️ Guía *{full_number}* emitida con observaciones SUNAT:\n{fault_msg}")
+        if result['accepted']:
+            msg = f"✅ Guía de remisión *{full_number}* aceptada por SUNAT."
+        elif result['pending']:
+            msg = f"⏳ Guía *{full_number}* enviada. SUNAT todavía no responde: revisa su estado antes de trasladar."
         else:
-            msg = f"✅ Guía de remisión *{full_number}* emitida correctamente."
-            pdf_url = result.get('pdfUrl')
-            if pdf_url:
-                msg += f"\n\n📄 PDF: {pdf_url}"
-            wa.send_text(phone, msg)
+            faults = '; '.join(str(f) for f in result['faults']) or 'sin detalle'
+            msg = f"❌ SUNAT no aceptó la guía *{full_number}*:\n{faults}"
+        if result['notes']:
+            msg += "\n\n⚠️ Observaciones de SUNAT:\n" + '\n'.join(str(n) for n in result['notes'])
+        if result['accepted'] and result['pdfUrl']:
+            msg += f"\n\n📄 PDF: {result['pdfUrl']}"
+        wa.send_text(phone, msg)
 
         sessions.clear(phone)
 
@@ -1245,7 +1307,11 @@ def _format_missing(missing: list) -> str:
         'quantity':       '🔢 Cantidad del producto',
         'unit_price':     '💰 Precio unitario',
         'doc_type':       '📄 Tipo de documento (¿factura o boleta?)',
+        'guia_reason':    '📋 Motivo: venta, compra, traslado o recojo',
         'guia_receiver':  '👤 Nombre/RUC del destinatario',
+        'guia_supplier':  '🏢 Nombre y RUC del proveedor',
+        'guia_establishment': '🏬 Código SUNAT del local de partida y del de llegada (el principal es 0000)',
+        'guia_district':  '📍 Distrito, provincia y departamento de cada dirección (ej: Ate - Lima - Lima)',
         'guia_driver':    '🚗 Datos del conductor (nombre, DNI, licencia)',
         'guia_vehicle':   '🔑 Placa del vehículo',
         'guia_addresses': '📍 Dirección de partida y llegada',

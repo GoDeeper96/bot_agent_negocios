@@ -51,7 +51,12 @@ REGLAS PARA ÓRDENES DE COMPRA:
 REGLAS PARA GUÍAS DE REMISIÓN:
 - El receptor (destinatario) puede identificarse por RUC (11 dígitos) o DNI (8 dígitos).
 - Extraer dirección de partida (departure_address) y dirección de llegada (arrival_address).
-- Ubigeo: código de 6 dígitos del distrito peruano (ej: "150101" para Lima Cercado). Si se menciona el distrito extrae el ubigeo, si no se sabe usar "150101".
+- Las direcciones deben terminar en "distrito - provincia - departamento" si se mencionan (ej: "AV. X 123 - ATE - LIMA - LIMA").
+- Ubigeo: solo si el usuario escribe el código de 6 dígitos; si no, null. NO lo adivines.
+- Motivo (reason): "01" venta (por defecto), "02" compra (Lichan recoge lo que compró a un proveedor), "04" traslado (mover mercadería entre locales propios de Lichan), "07" recojo de bienes transformados (Lichan recoge mercadería suya que mandó a procesar).
+- En compra y recojo, la otra empresa es el proveedor (supplier_ruc, supplier_name) y no el destinatario.
+- Factura relacionada: invoice_number con serie y número (ej: "E001-474").
+- En traslado, los códigos SUNAT de local (4 dígitos, ej: "0000", "0001") van en departure_establishment y arrival_establishment, solo si se mencionan.
 - Datos del transportista: nombre completo (split en firstname/lastname), DNI, licencia de conducir.
 - Placa del vehículo: formato peruano (ej: "ABC-123").
 - Fecha de traslado: formato YYYY-MM-DD. Si dice "hoy" usar fecha actual, si dice mañana calcular.
@@ -95,6 +100,12 @@ Responde ÚNICAMENTE con un JSON válido con esta estructura (sin markdown, sin 
   "payment_terms": "CONTADO|CREDITO 30 DIAS|etc o null",
   "notes": "observaciones adicionales o null",
   "guia": {{
+    "reason": "01|02|04|07",
+    "supplier_ruc": "RUC del proveedor o null",
+    "supplier_name": "razón social del proveedor o null",
+    "invoice_number": "serie-número de la factura relacionada o null",
+    "departure_establishment": "código del local de partida o null",
+    "arrival_establishment": "código del local de llegada o null",
     "receiver_ruc": "RUC 11 dígitos o null",
     "receiver_name": "razón social del destinatario o null",
     "total_weight_kg": número o null,
@@ -105,10 +116,10 @@ Responde ÚNICAMENTE con un JSON válido con esta estructura (sin markdown, sin 
     "transport_date": "YYYY-MM-DD o null",
     "driver_firstname": "primer nombre del conductor o null",
     "driver_lastname": "apellido del conductor o null",
-    "driver_dni": "DNI 8 dígitos del conductor o null",
+    "driver_dni": "DNI (8 dígitos) o carnet de extranjería (9 dígitos, conservar los ceros iniciales) del conductor o null",
     "driver_license": "número de licencia de conducir o null",
     "vehicle_plate": "placa del vehículo o null",
-    "transport_mode": "01 o 02 (01=privado, 02=público/tercero)"
+    "transport_mode": "02 (privado: se conoce el conductor y la placa) o 01 (público: lo lleva una empresa de transporte). Si no se indica, 02"
   }},
   "missing_fields": ["lista de campos requeridos que faltan"]
 }}
